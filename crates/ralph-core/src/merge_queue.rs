@@ -744,11 +744,10 @@ fn write_tree_reports_conflict(success: bool, stdout: &str) -> bool {
 }
 
 fn legacy_merge_conflicts(workspace: &Path, branch_name: &str) -> Result<bool, MergeQueueError> {
-    let worktree_dir = std::env::temp_dir().join(format!(
-        "ralph-merge-check-{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
+    let temp_root = tempfile::Builder::new()
+        .prefix("ralph-merge-check-")
+        .tempdir()?;
+    let worktree_dir = temp_root.path().join("wt");
 
     let result = legacy_merge_conflicts_in_worktree(workspace, &worktree_dir, branch_name);
 
@@ -761,7 +760,7 @@ fn legacy_merge_conflicts(workspace: &Path, branch_name: &str) -> Result<bool, M
         .args(["worktree", "prune"])
         .current_dir(workspace)
         .output();
-    let _ = fs::remove_dir_all(&worktree_dir);
+    drop(temp_root);
 
     result
 }

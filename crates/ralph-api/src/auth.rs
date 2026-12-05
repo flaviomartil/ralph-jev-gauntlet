@@ -65,7 +65,9 @@ impl Authenticator for TokenAuthenticator {
         });
 
         match provided_token {
-            Some(token) if token == self.expected_token => Ok(token),
+            Some(token) if constant_time_eq(token.as_bytes(), self.expected_token.as_bytes()) => {
+                Ok(token)
+            }
             Some(_) => Err(ApiError::unauthorized("invalid token")),
             None => Err(ApiError::unauthorized(
                 "token auth is enabled and no token was provided",
@@ -90,6 +92,15 @@ pub fn from_config(config: &ApiConfig) -> Result<Arc<dyn Authenticator>> {
             Ok(Arc::new(TokenAuthenticator::new(token)))
         }
     }
+}
+
+fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
+    let mut diff = provided.len() ^ expected.len();
+    for (idx, &exp_byte) in expected.iter().enumerate() {
+        let prov_byte = provided.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(prov_byte ^ exp_byte);
+    }
+    diff == 0
 }
 
 fn token_from_header(headers: &HeaderMap) -> Option<String> {
@@ -139,5 +150,14 @@ mod tests {
 
         let result = from_config(&config);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_handles_matches_and_mismatches() {
+        assert!(super::constant_time_eq(b"secret", b"secret"));
+        assert!(!super::constant_time_eq(b"secrex", b"secret"));
+        assert!(!super::constant_time_eq(b"secret1", b"secret"));
+        assert!(!super::constant_time_eq(b"sec", b"secret"));
+        assert!(!super::constant_time_eq(b"", b"secret"));
     }
 }

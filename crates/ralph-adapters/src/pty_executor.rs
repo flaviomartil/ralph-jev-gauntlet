@@ -1788,6 +1788,30 @@ fn handle_copilot_stream_line<H: StreamHandler>(
     dispatch_copilot_stream_event(event, handler, extracted_text, copilot_state)
 }
 
+fn safe_events_file_path(
+    workspace_root: &std::path::Path,
+    marker: &str,
+) -> Option<std::path::PathBuf> {
+    let trimmed = marker.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = std::path::Path::new(trimmed);
+    if rel.is_absolute()
+        || rel.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    Some(workspace_root.join(rel))
+}
+
 fn inject_ralph_runtime_env(cmd_builder: &mut CommandBuilder, workspace_root: &std::path::Path) {
     let Ok(current_exe) = env::current_exe() else {
         return;
@@ -1809,8 +1833,9 @@ fn inject_ralph_runtime_env(cmd_builder: &mut CommandBuilder, workspace_root: &s
 
     // Propagate RALPH_EVENTS_FILE so `ralph emit` from any CWD writes to the correct events file
     let marker = workspace_root.join(".ralph/current-events");
-    if let Ok(relative) = std::fs::read_to_string(&marker) {
-        let abs = workspace_root.join(relative.trim());
+    if let Ok(relative) = std::fs::read_to_string(&marker)
+        && let Some(abs) = safe_events_file_path(workspace_root, &relative)
+    {
         cmd_builder.env("RALPH_EVENTS_FILE", abs);
     }
 

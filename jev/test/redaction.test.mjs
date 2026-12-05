@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { askJev, readTail, recentEvents, redactDeep, redactSecrets } from "../lib/jev.mjs";
@@ -92,4 +92,33 @@ test("recentEvents reads only the end of a huge events log", () => {
   const events = recentEvents(ws, 3);
   assert.equal(events.length, 3);
   assert.equal(events[2].topic, "last");
+});
+
+test("recentEvents rejects escaping current-events markers and symlinks", () => {
+  const root = scratchDir("ev-esc");
+  const ws = join(root, "ws");
+  const outside = join(root, "secret.jsonl");
+  mkdirSync(join(ws, ".ralph"), { recursive: true });
+  writeFileSync(outside, '{"topic":"leaked","payload":"secret"}\n');
+
+  writeFileSync(join(ws, ".ralph", "current-events"), "../secret.jsonl\n");
+  assert.deepEqual(recentEvents(ws), []);
+
+  writeFileSync(join(ws, ".ralph", "current-events"), `${outside}\n`);
+  assert.deepEqual(recentEvents(ws), []);
+
+  writeFileSync(join(ws, ".ralph", "current-events"), ".ralph/link.jsonl\n");
+  symlinkSync(outside, join(ws, ".ralph", "link.jsonl"));
+  assert.deepEqual(recentEvents(ws), []);
+});
+
+test("redactSecrets hides age, gitlab, and npm tokens", () => {
+  const age = `AGE-SECRET-${"KEY-1"}${"A".repeat(24)}`;
+  const gl = `${"gl"}pat-${"a".repeat(24)}`;
+  const npmTok = `${"np"}m_${"a".repeat(24)}`;
+  for (const tok of [age, gl, npmTok]) {
+    const out = redactSecrets(`leaked ${tok} here`);
+    assert.ok(!out.includes(tok), out);
+    assert.match(out, /REDACTED/);
+  }
 });

@@ -423,6 +423,30 @@ fn join_error_to_io(error: tokio::task::JoinError) -> std::io::Error {
     std::io::Error::other(error.to_string())
 }
 
+fn safe_events_file_path(
+    workspace_root: &std::path::Path,
+    marker: &str,
+) -> Option<std::path::PathBuf> {
+    let trimmed = marker.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = std::path::Path::new(trimmed);
+    if rel.is_absolute()
+        || rel.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    Some(workspace_root.join(rel))
+}
+
 fn inject_ralph_runtime_env(command: &mut Command, workspace_root: &std::path::Path) {
     let Ok(current_exe) = env::current_exe() else {
         return;
@@ -444,8 +468,9 @@ fn inject_ralph_runtime_env(command: &mut Command, workspace_root: &std::path::P
 
     // Propagate RALPH_EVENTS_FILE so `ralph emit` from any CWD writes to the correct events file
     let marker = workspace_root.join(".ralph/current-events");
-    if let Ok(relative) = std::fs::read_to_string(&marker) {
-        let abs = workspace_root.join(relative.trim());
+    if let Ok(relative) = std::fs::read_to_string(&marker)
+        && let Some(abs) = safe_events_file_path(workspace_root, &relative)
+    {
         command.env("RALPH_EVENTS_FILE", &abs);
     }
 
@@ -1078,6 +1103,18 @@ mod tests {
             "events={}",
             workspace.join(".ralph/events/test-events.jsonl").to_string_lossy()
         )));
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_workspace_root_ignores_escaping_events_marker() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let workspace = temp_dir.path().to_path_buf();
+        std::fs::create_dir_all(workspace.join(".ralph")).unwrap();
+
+        for bad_marker in ["../../outside.jsonl", "/tmp/outside.jsonl", "   "] {
+            std::fs::write(workspace.join(".ralph/current-events"), bad_marker).unwrap();
+            assert_eq!(safe_events_file_path(&workspace, bad_marker), None);
+        }
     }
 
     #[tokio::test]

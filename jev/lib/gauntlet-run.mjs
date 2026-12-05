@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { askJev, envNumber, killActiveGroups, recentEvents, runGroup, runVerify, sh, tail, verifyFailure } from "./jev.mjs";
+import { isAbsolute, join } from "node:path";
+import { askJev, envNumber, killActiveGroups, recentEvents, redactSecrets, runGroup, runVerify, sh, tail, verifyFailure } from "./jev.mjs";
 import { assignLabels, criticPrompt, decide, jevQuestions, jevStage, parseCriteria, parseCriticOutput } from "./gauntlet.mjs";
 
 export function championRef(loopId, criteria) {
@@ -25,7 +25,7 @@ export function promoteChampion(ws, ref, candidate, expected) {
 }
 
 export function log(message) {
-  process.stderr.write(`ralph-gauntlet-judge: ${message}\n`);
+  process.stderr.write(`ralph-gauntlet-judge: ${redactSecrets(message)}\n`);
 }
 
 function git(ws, args, env = {}, input) {
@@ -98,30 +98,77 @@ export function snapshot(ws, workdir, onExcluded = () => {}) {
   return git(top, ["commit-tree", tree, ...(head ? ["-p", head] : []), "-m", "gauntlet attempt"], IDENTITY);
 }
 
-function unsafeLink(root, path) {
-  let target;
-  try {
-    target = readlinkSync(join(root, path));
-  } catch {
-    return false;
+const MAX_LINK_HOPS = 40;
+
+function isLoopState(path) {
+  return path === ".ralph" || path.startsWith(".ralph/");
+}
+
+function unsafeLink(root, path, links) {
+  const readTarget = (relPath) => {
+    if (links?.has(relPath)) return links.get(relPath);
+    if (links) return null;
+    try {
+      return readlinkSync(join(root, relPath));
+    } catch {
+      return null;
+    }
+  };
+  const initial = readTarget(path);
+  if (initial === null) return false;
+  if (!initial || isAbsolute(initial) || initial.startsWith("\\")) return true;
+
+  const parentParts = path.split("/");
+  parentParts.pop();
+  const stack = parentParts.filter(Boolean);
+  const queue = initial.split(/[\\/]+/).filter(Boolean);
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) return true;
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+    const cur = stack.join("/");
+    if (isLoopState(cur) || isSecretLike(cur)) return true;
+    const nextTarget = readTarget(cur);
+    if (nextTarget !== null) {
+      if (++hops > MAX_LINK_HOPS) return true;
+      if (!nextTarget || isAbsolute(nextTarget) || nextTarget.startsWith("\\")) return true;
+      stack.pop();
+      queue.unshift(...nextTarget.split(/[\\/]+/).filter(Boolean));
+    }
   }
-  if (isAbsolute(target)) return true;
-  const resolved = resolve(dirname(join(root, path)), target);
-  const rel = relative(root, resolved);
-  return rel === "" || rel.startsWith("..") || isAbsolute(rel) || isSecretLike(rel);
+
+  const finalRel = stack.join("/");
+  return finalRel === "" || isLoopState(finalRel) || isSecretLike(finalRel);
 }
 
 export function exportTree(ws, sha, dir) {
   mkdirSync(dir, { recursive: true });
   execFileSync("sh", ["-c", 'git archive --format=tar "$1" | tar -x -C "$2"', "sh", sha, dir], { cwd: ws, stdio: ["ignore", "ignore", "pipe"] });
+  const entries = git(ws, ["ls-tree", "-r", "-z", sha])
+    .split("\0")
+    .filter(Boolean)
+    .map((entry) => {
+      const tab = entry.indexOf("\t");
+      return { meta: entry.slice(0, tab), path: entry.slice(tab + 1) };
+    });
+  const links = new Map();
+  for (const { meta, path } of entries) {
+    if (!meta.startsWith("120000 ")) continue;
+    try {
+      links.set(path, readlinkSync(join(dir, path)));
+    } catch {}
+  }
   const hidden = [];
-  for (const entry of git(ws, ["ls-tree", "-r", "-z", sha]).split("\0").filter(Boolean)) {
-    const tab = entry.indexOf("\t");
-    const meta = entry.slice(0, tab);
-    const path = entry.slice(tab + 1);
+  for (const { meta, path } of entries) {
     const isLink = meta.startsWith("120000 ");
-    const loopState = path === ".ralph" || path.startsWith(".ralph/");
-    if (loopState || isSecretLike(path) || (isLink && unsafeLink(dir, path))) {
+    if (isLoopState(path) || isSecretLike(path) || (isLink && unsafeLink(dir, path, links))) {
       rmSync(join(dir, path), { force: true, recursive: true });
       hidden.push(path);
     }
@@ -170,9 +217,9 @@ export async function runCritic(prompt, workdir, env = process.env) {
     timeoutMs,
     maxOutput: 64 * 1024 * 1024,
   });
-  if (res.error) throw new Error(`critic '${cmd}' failed: ${res.error.message}`);
+  if (res.error) throw new Error(`critic '${cmd}' failed: ${redactSecrets(res.error.message)}`);
   if (res.timedOut) throw new Error(`critic '${cmd}' failed: timed out after ${timeoutMs}ms`);
-  if (res.code !== 0) throw new Error(`critic '${cmd}' exited with ${res.code ?? res.signal}: ${tail(res.stderr, 300)}`);
+  if (res.code !== 0) throw new Error(`critic '${cmd}' exited with ${res.code ?? res.signal}: ${redactSecrets(tail(res.stderr, 300))}`);
   return res.stdout;
 }
 
@@ -227,11 +274,12 @@ export function sweepStale(base, now = Date.now()) {
     if (!name.startsWith("ralph-gauntlet-")) continue;
     const path = join(base, name);
     try {
-      const st = statSync(path);
+      const st = lstatSync(path);
       if (!st.isDirectory() || (uid !== null && st.uid !== uid)) continue;
       let owner = null;
       try {
-        owner = JSON.parse(readFileSync(join(path, OWNER_FILE), "utf8"));
+        const ownerPath = join(path, OWNER_FILE);
+        if (lstatSync(ownerPath).isFile()) owner = JSON.parse(readFileSync(ownerPath, "utf8"));
       } catch {}
       const orphaned = owner && Number.isInteger(owner.pid) && owner.host === hostname() ? !processAlive(owner.pid) : now - st.mtimeMs > STALE_MS;
       if (orphaned) {

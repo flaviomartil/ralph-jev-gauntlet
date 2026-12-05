@@ -762,3 +762,70 @@ test("snapshot includes force-staged ignored files in a repository without commi
   git(ws, ["add", "-f", "a.gen", ".gitignore"]);
   assert.deepEqual(files(ws, snapshot(ws, scratchDir("work"))), [".gitignore", "a.gen"]);
 });
+
+test("exportTree removes multi-hop symlink chains that escape root, target secrets, target .ralph, or cycle", () => {
+  const ws = initRepo(scratchDir("chain"));
+  mkdirSync(join(ws, "a", "b"), { recursive: true });
+  writeFileSync(join(ws, ".env"), "SECRET=1");
+  writeFileSync(join(ws, "ok.txt"), "ok");
+  symlinkSync("..", join(ws, "a", "b", "up"));
+  symlinkSync("up/../../outside", join(ws, "a", "b", "escape"));
+  symlinkSync("up/../.env", join(ws, "a", "b", "to-env"));
+  symlinkSync("up/../.ralph/agent/scratchpad.md", join(ws, "a", "b", "to-ralph"));
+  symlinkSync("loop-b", join(ws, "loop-a"));
+  symlinkSync("loop-a", join(ws, "loop-b"));
+  git(ws, ["add", "-f", "."]);
+  git(ws, ["commit", "-q", "-m", "chains"]);
+  const out = join(scratchDir("out"), "A");
+  const hidden = exportTree(ws, snapshot(ws, scratchDir("work")), out);
+  for (const bad of ["a/b/escape", "a/b/to-env", "a/b/to-ralph", "loop-a", "loop-b", ".env"]) {
+    assert.ok(hidden.includes(bad), `expected ${bad} to be hidden, got ${JSON.stringify(hidden)}`);
+    assert.throws(() => lstatSync(join(out, bad)));
+  }
+  assert.equal(existsSync(join(out, "ok.txt")), true);
+  assert.doesNotThrow(() => lstatSync(join(out, "a", "b", "up")));
+});
+
+test("sweepStale ignores symlinks in the scratch base directory", () => {
+  const base = scratchDir("sweep-link");
+  const victim = scratchDir("victim");
+  writeFileSync(join(victim, "keep.txt"), "safe");
+  const link = join(base, "ralph-gauntlet-symlink");
+  symlinkSync(victim, link);
+  assert.equal(sweepStale(base), 0);
+  assert.equal(existsSync(join(victim, "keep.txt")), true);
+  assert.doesNotThrow(() => lstatSync(link));
+});
+
+test("runVerify strips TYPESAFE_API_KEY and verifyFailure redacts secrets", async () => {
+  const ws = scratchDir("verify-sec");
+  const script = join(ws, "check.sh");
+  writeFileSync(script, '#!/bin/sh\nprintf "KEY=%s TOKEN=%s%s\\n" "${TYPESAFE_API_KEY:-unset}" "ghp_" "0123456789abcdefghijABCDEFGHIJ"\nexit 1\n');
+  chmodSync(script, 0o755);
+  const run = await runVerify(ws, {
+    TYPESAFE_API_KEY: "should-not-leak",
+    RALPH_JEV_VERIFY_CMD: "./check.sh",
+  });
+  assert.equal(run.passed, false);
+  assert.match(run.output_tail, /KEY=unset/);
+  assert.doesNotMatch(run.output_tail, /should-not-leak/);
+  const failure = verifyFailure(run);
+  assert.doesNotMatch(failure, /0123456789abcdefghijABCDEFGHIJ/);
+  assert.match(failure, /REDACTED/);
+});
+
+test("runCritic redacts secrets in stderr when critic fails", async () => {
+  const g = loopRepo();
+  const critic = join(g.root, "leak-critic.sh");
+  writeFileSync(critic, '#!/bin/sh\ncat >/dev/null\nprintf "err %s%s\\n" "ghp_" "0123456789abcdefghijABCDEFGHIJ" >&2\nexit 2\n');
+  chmodSync(critic, 0o755);
+  const { runCritic } = await import("../lib/gauntlet-run.mjs");
+  await assert.rejects(
+    runCritic("p", g.root, { ...g.env, RALPH_GAUNTLET_CRITIC_CMD: JSON.stringify([critic]) }),
+    (err) => {
+      assert.doesNotMatch(err.message, /0123456789abcdefghijABCDEFGHIJ/);
+      assert.match(err.message, /REDACTED/);
+      return true;
+    },
+  );
+});

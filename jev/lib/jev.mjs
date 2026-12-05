@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 export function jevConfig(env = process.env) {
   return {
@@ -59,9 +59,12 @@ export function tripCircuit(reason) {
 
 const REDACTIONS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[REDACTED PRIVATE KEY]"],
+  [/\bAGE-SECRET-KEY-1[0-9A-Z]{20,}\b/g, "[REDACTED]"],
   [/\b(sk|rk|pk)-(live|test|proj|ant)?[-_]?[A-Za-z0-9_-]{16,}/g, "[REDACTED]"],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "[REDACTED]"],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]"],
+  [/\bglpat-[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]"],
+  [/\bnpm_[A-Za-z0-9]{20,}\b/g, "[REDACTED]"],
   [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, "[REDACTED]"],
   [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]"],
   [/\bAIza[0-9A-Za-z_-]{30,}/g, "[REDACTED]"],
@@ -161,12 +164,31 @@ export function readTail(path, maxBytes) {
   }
 }
 
+function pathEscapes(rel) {
+  return !rel || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+}
+
+export function safeWorkspacePath(workspace, candidate) {
+  const raw = String(candidate ?? "").trim();
+  if (!raw) return null;
+  const base = resolve(workspace);
+  const target = resolve(base, raw);
+  if (pathEscapes(relative(base, target)) || !existsSync(target)) return null;
+  try {
+    const realBase = realpathSync(base);
+    const realTarget = realpathSync(target);
+    if (pathEscapes(relative(realBase, realTarget))) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
 export function recentEvents(workspace, count = 15) {
-  const marker = join(workspace, ".ralph", "current-events");
-  const path = existsSync(marker)
-    ? resolve(workspace, readFileSync(marker, "utf8").trim())
-    : join(workspace, ".ralph", "events.jsonl");
-  if (!existsSync(path)) return [];
+  const marker = safeWorkspacePath(workspace, join(".ralph", "current-events"));
+  const target = marker ? readFileSync(marker, "utf8").trim() : join(".ralph", "events.jsonl");
+  const path = safeWorkspacePath(workspace, target);
+  if (!path) return [];
   return readTail(path, EVENTS_TAIL_BYTES)
     .split("\n")
     .filter(Boolean)
@@ -233,7 +255,7 @@ export function taskCounts(workspace) {
 }
 
 export function fail(prefix, error) {
-  process.stderr.write(`${prefix}: ${error.message}\n`);
+  process.stderr.write(`${prefix}: ${redactSecrets(error.message)}\n`);
   process.exit(error.message === "circuit open" ? 2 : 1);
 }
 
@@ -310,9 +332,11 @@ export function runGroup(command, args, { cwd, env, input = "", timeoutMs, maxOu
 export async function runVerify(ws, env = process.env) {
   const command = String(env.RALPH_JEV_VERIFY_CMD ?? "").trim();
   if (!command) return null;
+  const verifyEnv = { ...process.env, ...env };
+  delete verifyEnv.TYPESAFE_API_KEY;
   const res = await runGroup("sh", ["-c", command], {
     cwd: ws,
-    env: { ...process.env, ...env },
+    env: verifyEnv,
     timeoutMs: envNumber("RALPH_JEV_VERIFY_TIMEOUT_MS", 300000, env),
   });
   return {
@@ -327,5 +351,5 @@ export async function runVerify(ws, env = process.env) {
 export function verifyFailure(run) {
   if (!run || run.passed) return null;
   const how = run.timed_out ? "timed out" : `exited with ${run.exit_code ?? "an error"}`;
-  return `verification command \`${run.command}\` ${how}: ${run.output_tail.replace(/\s+/g, " ").trim().slice(-600)}`;
+  return redactSecrets(`verification command \`${run.command}\` ${how}: ${run.output_tail.replace(/\s+/g, " ").trim().slice(-600)}`);
 }

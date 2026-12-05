@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { askJev, readStdinJson } from "./lib/jev.mjs";
+import { askJev, readStdinJson, redactSecrets } from "./lib/jev.mjs";
 import { MODES } from "./lib/hooks.mjs";
 
 const mode = MODES[process.argv[2]];
@@ -25,7 +25,8 @@ askJev(state, mode.questions)
     process.exit(blocking ? 1 : 0);
   })
   .catch((e) => {
-    process.stderr.write(`ralph-jev ${process.argv[2]}: Jev unavailable (${e.message}), skipping\n`);
-    process.stdout.write(`${JSON.stringify({ metadata: { skipped: true, error: e.message } })}\n`);
+    const msg = redactSecrets(e.message);
+    process.stderr.write(`ralph-jev ${process.argv[2]}: Jev unavailable (${msg}), skipping\n`);
+    process.stdout.write(`${JSON.stringify({ metadata: { skipped: true, error: msg } })}\n`);
     process.exit(0);
   });
